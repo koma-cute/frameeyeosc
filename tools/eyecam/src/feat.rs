@@ -208,6 +208,14 @@ const LID_EDGE_ROWS: usize = 1;
 /// reach its edge: a lid that low hides its upper half): the same wearer's left eye had its upper line at -0.25 r, under
 /// the centre, on more than half of its widen frames; the developer's recordings, 0.001% of such frames.
 const UPPER_WHOLE_VIS: f64 = 0.75;
+/// The pupil also counts as seen whole there when UPPER_WHOLE_VIS of its rays within UPPER_RAYS_DEG of straight up (11
+/// of the 64) reach its edge: a lower upper lid hides the pupil's top first, while a pupil whose iris is shaded on the
+/// temporal side loses its sideways rays (the step to the iris under RAY_STEP) and keeps its top ones. A wearer's right
+/// eye had 313 of its 655 widen frames under UPPER_WHOLE_VIS, nearly all their misses on the temporal side, and 193 of
+/// those with the top rays. In a recording of that eye in a dark scene, counted whole, its normal frames read as
+/// almost shut on 0.08 of them instead of 0.60, and its widen frames as widened on 0.35 instead of 0.01. The close
+/// steps of the developer's 16 recordings have no such frame (0 of 373 with a pupil).
+const UPPER_RAYS_DEG: f64 = 30.0;
 /// With the pupil seen whole, a line found lower than ABOVE_PUPIL_B of its minor semi-axis above its centre is searched
 /// for again above the pupil (rows from the band's top to ABOVE_PUPIL_PX px above the pupil), and the line found there
 /// replaces it if it is not pushed against that band's edge and its inlier share is at least the first one's: a
@@ -413,7 +421,8 @@ struct Cand {
     left: bool,
 }
 
-/// A found pupil: ellipse centre, semi-axes (a >= b), the fitted ellipse, the dark level, visible ray share.
+/// A found pupil: ellipse centre, semi-axes (a >= b), the fitted ellipse, the dark level, visible ray share, and that
+/// share among the rays within UPPER_RAYS_DEG of straight up.
 #[derive(Clone, Copy, Debug)]
 pub struct Pupil {
     pub cx: f64,
@@ -423,6 +432,7 @@ pub struct Pupil {
     pub ell: Ellipse,
     pub inner: f64,
     pub vis: f64,
+    pub top_vis: f64,
 }
 
 /// One lid line: quadratic over the iris columns, its height at the pupil column, inlier share, edge strength, and
@@ -483,7 +493,8 @@ pub struct Features {
     pub lower_frac: f64,
     pub box_mean: f64,
     /// The pupil was seen, and the upper lid line found was pushed against its band's edge (LID_EDGE_SHARE) or lay below
-    /// the centre of a pupil seen whole (UPPER_WHOLE_VIS): left out, the upper lid has no line on this frame.
+    /// the centre of a pupil seen whole (UPPER_WHOLE_VIS, UPPER_RAYS_DEG): left out, the upper lid has no line on this
+    /// frame.
     pub upper_edge: bool,
     /// The lower lid line found was pushed against its band's far edge: left out, no lower line on this frame (live also
     /// sets it when it replaces a line found far below the last one, live::LOWER_DROP_MAX).
@@ -980,8 +991,9 @@ impl Extractor {
         f.iris_r = r;
         f.iris_n = n;
         let rn = r_ref.unwrap_or(if r.is_finite() { r } else { 2.0 * p.a });
-        let (upper, lower, margin) = self.lids(&p, rn, xmax, p.vis >= UPPER_WHOLE_VIS);
-        let no_line = |u: &Lid| u.on_edge() || (p.vis >= UPPER_WHOLE_VIS && u.y_at > p.cy);
+        let whole = p.vis >= UPPER_WHOLE_VIS || p.top_vis >= UPPER_WHOLE_VIS;
+        let (upper, lower, margin) = self.lids(&p, rn, xmax, whole);
+        let no_line = |u: &Lid| u.on_edge() || (whole && u.y_at > p.cy);
         f.upper_edge = upper.is_some_and(|u| no_line(&u));
         if let Some(u) = upper.filter(|u| !no_line(u)) {
             f.upper_skin_y = u.y_at;
@@ -1184,14 +1196,19 @@ impl Extractor {
         let mut pts: Vec<(f64, f64)> = Vec::with_capacity(NRAY);
         let mut ok = 0usize;
         let (mut left_n, mut left_ok) = (0usize, 0usize);
+        let (mut top_n, mut top_ok) = (0usize, 0usize);
+        let top_sin = -UPPER_RAYS_DEG.to_radians().cos();
         let mut ov = Vec::with_capacity(nr);
         let x_lo = self.opf_x0 as f64;
         for k in 0..NRAY {
             if last_x[k] < x_lo {
                 continue;
             }
-            let left = (k as f64 * (std::f64::consts::TAU / NRAY as f64)).cos() < -0.5;
+            let ang = k as f64 * (std::f64::consts::TAU / NRAY as f64);
+            let left = ang.cos() < -0.5;
+            let top = ang.sin() < top_sin;
             left_n += left as usize;
+            top_n += top as usize;
             let row = &prof[k * nr..(k + 1) * nr];
             ov.clear();
             ov.extend(rs.iter().zip(row).filter(|(r, _)| **r > 1.25 * r0 && **r < 1.7 * r0).map(|(_, &v)| v as f64));
@@ -1212,7 +1229,7 @@ impl Extractor {
             }
             ok += 1;
             left_ok += left as usize;
-            let ang = k as f64 * (std::f64::consts::TAU / NRAY as f64);
+            top_ok += top as usize;
             pts.push((cx + ang.cos() * r, cy + ang.sin() * r));
         }
         if pts.len() < 10 {
@@ -1223,7 +1240,9 @@ impl Extractor {
         if !(5.0 < b && a < 60.0 && b / a > 0.35) || (!self.search.legacy && a > RAY_REACH * r0) {
             return None;
         }
-        Some((Pupil { cx: e.cx, cy: e.cy, a, b, ell: e, inner, vis: ok as f64 / NRAY as f64 }, left_ok as f64 / left_n as f64))
+        let top_vis = if top_n == 0 { 0.0 } else { top_ok as f64 / top_n as f64 };
+        let vis = ok as f64 / NRAY as f64;
+        Some((Pupil { cx: e.cx, cy: e.cy, a, b, ell: e, inner, vis, top_vis }, left_ok as f64 / left_n as f64))
     }
 
     /// Iris radius from limbus crossings on rays to the left and right (top and bottom excluded), mapped into the
@@ -1806,6 +1825,30 @@ mod tests {
         let p = p.expect("pupil");
         assert!(p.vis >= UPPER_WHOLE_VIS && (step as f64) < p.cy - ABOVE_PUPIL_B * p.b, "{p:?}");
         assert!(!f.upper_edge && (f.upper_skin_y - step as f64).abs() < 3.0, "{f:?}");
+    }
+
+    #[test]
+    fn a_pupil_shaded_on_the_temporal_side_keeps_its_top_rays() {
+        // A pupil (24, radius 20) at (250, 200) in an iris (90, radius 45) that is only 35, 11 levels above the pupil,
+        // further than 18 px toward small x: the rays toward the temporal side miss the edge (a step under RAY_STEP),
+        // the top ones reach it.
+        let eye = |shade: &dyn Fn(f64, f64) -> bool| {
+            let mut ex = Extractor { opf: vec![150; W * H], opf_x0: 0, ..Extractor::default() };
+            for y in 0..H {
+                for x in 0..W {
+                    let (dx, dy) = (x as f64 - 250.0, y as f64 - 200.0);
+                    let d = dx.hypot(dy);
+                    let iris = if shade(dx, dy) { 35 } else { 90 };
+                    ex.opf[y * W + x] = if d < 20.0 { 24 } else if d < 45.0 { iris } else { 150 };
+                }
+            }
+            ex.refine_pupil((250.0, 200.0), 20.0, 347.0, RAY_STEP).expect("the other rays").0
+        };
+        let p = eye(&|dx, _| dx < -18.0);
+        assert!(p.vis < UPPER_WHOLE_VIS && p.top_vis >= UPPER_WHOLE_VIS, "{p:?}");
+        // The same shading above the pupil (small y) takes the top rays.
+        let p = eye(&|_, dy| dy < -18.0);
+        assert!(p.top_vis < UPPER_WHOLE_VIS, "{p:?}");
     }
 
     /// Pupil (12, radius 18) at (230, 200) in an iris (70, radius 45) on sclera (120), a ring of brighter iris (85) at
